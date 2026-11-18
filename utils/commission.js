@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Order = require("../models/Orders");
 const Seller = require("../models/Seller");
 const SellerLedger = require("../models/SellerLedger");
@@ -37,9 +38,9 @@ const splitGross = (gross, percent) => {
  * When a customer payment succeeds, credit each seller with their product
  * total minus commission. Delivery fee is not included. Idempotent.
  */
-const settleOrderCommission = async (orderId) => {
-  const order = await Order.findById(orderId).lean();
-  if (!order || order.payment?.status !== "paid" || order.commissionSettled || order.commissionReversed) {
+const settleInSession = async (orderId, session) => {
+  const order = await Order.findById(orderId).session(session).lean();
+  if (!order || order.payment?.status !== "paid" || order.commissionSettled || order.commissionReversed || ["cancelled", "returned"].includes(order.status)) {
     return order;
   }
 
@@ -49,6 +50,7 @@ const settleOrderCommission = async (orderId) => {
     ...new Set((order.items || []).map((item) => String(item.seller?.sellerId || "")).filter(Boolean)),
   ];
   const sellers = await Seller.find({ _id: { $in: sellerIds } })
+    .session(session)
     .select("name commissionPercent")
     .lean();
   const sellerById = new Map(sellers.map((seller) => [String(seller._id), seller]));
@@ -115,12 +117,12 @@ const settleOrderCommission = async (orderId) => {
           paidAt: order.payment?.paidAt || new Date(),
         },
       },
-      { upsert: true },
+      { upsert: true, session },
     );
   }
 
   await Order.updateOne(
-    { _id: order._id, commissionSettled: { $ne: true } },
+    { _id: order._id, commissionSettled: { $ne: true }, commissionReversed: { $ne: true } },
     {
       $set: {
         items,
@@ -131,9 +133,19 @@ const settleOrderCommission = async (orderId) => {
         commissionSettledAt: new Date(),
       },
     },
+    { session },
   );
 
-  return Order.findById(orderId).lean();
+  return Order.findById(orderId).session(session).lean();
+};
+
+const settleOrderCommission = async (orderId) => {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => { result = await settleInSession(orderId, session); });
+    return result;
+  } finally { await session.endSession(); }
 };
 
 const reverseOrderCommission = async (orderId) => {

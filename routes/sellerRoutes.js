@@ -541,6 +541,12 @@ router.put("/me/orders/:id/status", async (req, res) => {
       });
     }
 
+    if (status === 'cancelled') {
+      const cancelled = await require('../utils/orderCancellation').cancel({ id: order._id,
+        actor: { id: String(seller._id), role: 'seller' }, reason: req.body.reason || 'Cancelled by seller' });
+      return res.json({ success: true, message: cancelled.cancellation?.state === 'processing'
+        ? 'Order cancelled. Original-payment refund is pending.' : 'Order cancelled and eligible refund recorded.', data: cancelled });
+    }
     const prevStatus = order.status;
     const updateData = { status };
     let handoverPlain = null;
@@ -552,17 +558,28 @@ router.put("/me/orders/:id/status", async (req, res) => {
       updateData.deliveryHandoverVerifiedAt = null;
       updateData.deliveryHandoverVerifiedByDriver = null;
     }
+    if (status === 'cancelled' && (order.payment?.onlineAttempt || order.payment?.cashCollectionStarted || order.payment?.convertedFromCod)) {
+      return res.status(409).json({ success: false, message: 'Online payment must be resolved by an administrator before cancellation.' });
+    }
     if (status === "cancelled") {
       updateData.cancelledAt = new Date();
       updateData.cancelReason = "Cancelled by seller";
     }
 
-    const updated = await Order.findByIdAndUpdate(req.params.id, updateData, { new: true });
+    if (prevStatus !== status) {
+      updateData.$push = { statusHistory: { from: prevStatus, to: status,
+        reason: String(req.body.reason || 'Seller status update').slice(0, 500), changedAt: new Date() } };
+    }
+    const updated = status === 'cancelled'
+      ? await Order.findOneAndUpdate({ _id: order._id, status: order.status, 'payment.onlineAttempt': null,
+          'payment.method': order.payment.method, 'payment.status': order.payment.status, 'payment.cashCollectionStarted': { $ne: true } }, updateData, { new: true })
+      : await Order.findByIdAndUpdate(req.params.id, updateData, { new: true });
+    if (!updated) return res.status(409).json({ success: false, message: 'Order payment changed. Refresh and try again.' });
     if (status === "cancelled" && order.payment?.status === "paid") {
       await reverseOrderCommission(order._id);
     }
     if (updated && prevStatus !== status) {
-      await notifyOrderStatus(updated, status, { handoverCode: handoverPlain });
+      await notifyOrderStatus(updated, status, { previousStatus: prevStatus });
     }
     res.json({ success: true, message: `Order marked ${status.replace(/_/g, " ")}`, data: updated });
   } catch (error) {

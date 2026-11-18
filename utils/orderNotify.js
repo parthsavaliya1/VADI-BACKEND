@@ -2,6 +2,11 @@ const User = require("../models/User");
 const Notification = require("../models/Notification");
 const { sendExpoPush } = require("./expoPushSend");
 
+const Order = require('../models/Orders');
+const Job = require('../models/OrderStatusNotice');
+const { decryptHandoverCode } = require('./deliveryHandover');
+const { createOrderStatusQueue } = require('./orderStatusQueue');
+
 const COPY = {
   en: {
     placed: ["Order placed", "We received your order {n}."],
@@ -49,16 +54,20 @@ function line(lang, status, orderNumber) {
  * Save an in-app notice and send a push. Failures are logged and never thrown,
  * so an order status change still succeeds if Expo is unreachable.
  */
-async function notifyUser({ userId, title, body, kind = "order", orderId, data }) {
+async function notifyUser({ userId, title, body, kind = "order", orderId, data, deliveryKey }) {
   if (!userId || !title || !body) return;
   try {
-    await Notification.create({
+    const notice = {
       title,
       body,
       user: userId,
       order: orderId || null,
       kind,
-    });
+    };
+    if (deliveryKey) {
+      const result = await Notification.updateOne({ deliveryKey }, { $setOnInsert: { ...notice, deliveryKey } }, { upsert: true });
+      if (result.upsertedCount !== 1) return;
+    } else await Notification.create(notice);
     const user = await User.findById(userId).select("pushToken").lean();
     if (!user?.pushToken) return;
     await sendExpoPush([user.pushToken], {
@@ -71,23 +80,52 @@ async function notifyUser({ userId, title, body, kind = "order", orderId, data }
   }
 }
 
-async function notifyOrderStatus(order, status, extra = {}) {
+async function deliverOrderStatus(order, status, extra = {}) {
   if (!order?.user || !status) return;
-  const user = await User.findById(order.user).select("preferredLanguage").lean();
+  const user = await User.findById(order.user).select("preferredLanguage pushToken").lean();
   const lang = user?.preferredLanguage || "en";
   const message = line(lang, status, order.orderNumber);
   let body = message.body;
-  if (status === "out_for_delivery" && extra.handoverCode) {
-    body = `${body} Code: ${extra.handoverCode}`;
+  if (extra.correction) {
+    const corrections = {
+      en: ['Order status corrected', 'Correction: ', ' The previous status update was sent by mistake.'],
+      hi: ['ऑर्डर की स्थिति में सुधार', 'सुधार: ', ' पिछला स्थिति अपडेट गलती से भेजा गया था।'],
+      gu: ['ઓર્ડરની સ્થિતિમાં સુધારો', 'સુધારો: ', ' અગાઉની સ્થિતિની જાણ ભૂલથી મોકલવામાં આવી હતી.'],
+    };
+    const correction = corrections[lang] || corrections.en;
+    message.title = correction[0];
+    body = correction[1] + body + correction[2];
   }
-  await notifyUser({
-    userId: order.user,
-    title: message.title,
-    body,
-    kind: "order",
-    orderId: order._id,
-    data: { status },
+  if (status === 'out_for_delivery' && order.deliveryHandoverCipher) {
+    const code = decryptHandoverCode(order.deliveryHandoverCipher);
+    if (code) body += ' Code: ' + code;
+  }
+  // Unique delivery key prevents duplicate inbox entries after a worker restart.
+  // Claim the durable notice before the external push (which cannot be transactional).
+  const notice = {
+    user: order.user, order: order._id, kind: 'order', title: message.title, body,
+  };
+  let created = true;
+  if (extra.deliveryKey) {
+    const result = await Notification.updateOne({ deliveryKey: extra.deliveryKey },
+      { $setOnInsert: { ...notice, deliveryKey: extra.deliveryKey } }, { upsert: true });
+    created = result.upsertedCount === 1;
+  } else {
+    await Notification.create(notice);
+  }
+  if (!created) return;
+  if (user?.pushToken) await sendExpoPush([user.pushToken], {
+    title: message.title, body,
+    data: { type: 'order', orderId: String(order._id), status, correction: Boolean(extra.correction) },
   });
 }
 
-module.exports = { notifyUser, notifyOrderStatus };
+const queue = createOrderStatusQueue({ Job, Order, send: deliverOrderStatus });
+async function notifyOrderStatus(order, status, extra = {}) {
+  if (!order?.user || !status) return;
+  // Return approval/rejection is a separate event, not a fulfillment status rollback.
+  if (status === 'returned') return deliverOrderStatus(order, status, extra);
+  await queue.enqueue(order, status, extra);
+}
+
+module.exports = { notifyUser, notifyOrderStatus, runDueOrderNotifications: queue.runDue };

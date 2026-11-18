@@ -5,6 +5,7 @@ const Product = require("../models/Product");
 const Category = require("../models/Category");
 const Seller = require("../models/Seller");
 const Order = require("../models/Orders");
+const { assignOrderStaff } = require("../utils/assignOrderStaff");
 const { reopenDeliveredOrder } = require("../utils/orderCorrections");
 const Payment = require("../models/Payment");
 const User = require("../models/User");
@@ -390,6 +391,7 @@ router.get("/orders", async (req, res) => {
     const skip = (pageNumber - 1) * pageSize;
     const [orders, total] = await Promise.all([
       Order.find(filter).populate("items.product", "name image").populate("user", "name email phone")
+        .populate("assignedDriver", "name phone isActive")
         .sort(sort).skip(skip).limit(pageSize).lean(),
       Order.countDocuments(filter),
     ]);
@@ -419,7 +421,8 @@ router.get("/orders/:id", async (req, res) => {
     const order = await Order.findById(id)
       .select("+deliveryHandoverCipher")
       .populate("items.product", "name image")
-      .populate("user", "name email phone");
+      .populate("user", "name email phone")
+      .populate("assignedDriver", "name phone isActive");
 
     if (!order) {
       return res.status(404).json({ success: false, message: "Order not found" });
@@ -441,6 +444,14 @@ router.get("/orders/:id", async (req, res) => {
     delete orderPayload.deliveryHandoverCipher;
 
     const payment = await Payment.findOne({ order: order._id }).lean();
+    if (order.returnRequest?.status) {
+      try {
+        const plan = quoteReturn(order);
+        const paid = order.payment?.status === 'paid' || payment?.status === 'success';
+        orderPayload.returnRefundPreview = { amount: paid ? plan.amount : 0, destination: paid && plan.amount > 0
+          ? (['upi', 'card', 'wallet', 'online'].includes(order.payment?.method) ? 'original' : 'wallet') : 'none' };
+      } catch (error) { orderPayload.returnRefundPreview = { error: error.message }; }
+    }
     res.json({ success: true, data: { order: orderPayload, payment } });
   } catch (error) {
     console.error("Admin get order error:", error);
@@ -452,10 +463,29 @@ router.get("/orders/:id", async (req, res) => {
   }
 });
 
+router.post('/orders/:id/cash-collection', async (req, res) => {
+  try {
+    const data = await require('../utils/cashCollection').cashCollection({ orderId: req.params.id,
+      actorId: req.auth.id, action: req.body.action || 'check' });
+    res.json({ success: true, data });
+  } catch (error) { res.status(error.statusCode || 503).json({ success: false, message: error.statusCode ? error.message : 'Payment check is temporarily unavailable. Do not collect cash.' }); }
+});
+
+router.put('/orders/:id/assign', async (req, res) => {
+  try {
+    const data = await assignOrderStaff({ orderId: req.params.id, driverId: req.body.driverId,
+      currentDriverId: req.body.currentDriverId, adminId: req.auth.id });
+    res.json({ success: true, message: 'Delivery staff assignment saved.', data });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false,
+      message: error.statusCode ? error.message : 'Could not assign delivery staff' });
+  }
+});
+
 router.post("/orders/:id/reopen", async (req, res) => {
   try {
     const updated = await reopenDeliveredOrder({ ...req.body, id: req.params.id, adminId: req.auth?.id || req.admin?.id });
-    try { await notifyOrderStatus(updated, updated.status); }
+    try { await notifyOrderStatus(updated, updated.status, { previousStatus: 'delivered' }); }
     catch (error) { console.error("Reopen notification failed:", error.message); }
     res.json({ success: true, message: "Order reopened. Payment and delivery details have been updated.", data: updated });
   } catch (error) {
@@ -466,6 +496,8 @@ router.post("/orders/:id/reopen", async (req, res) => {
 router.put("/orders/:id/status", (req, res, next) =>
   forward(orderRoutes, `/${req.params.id}/status`)(req, res, next),
 );
+router.post('/orders/:id/cancel/refund/check', (req, res, next) =>
+  forward(orderRoutes, '/' + req.params.id + '/cancel/refund/check')(req, res, next));
 router.post("/orders/:id/cancel", (req, res, next) =>
   forward(orderRoutes, `/${req.params.id}/cancel`)(req, res, next),
 );
@@ -740,25 +772,11 @@ router.get("/app-theme", forward(appThemeRoutes, "/"));
 router.put("/app-theme", forward(appThemeRoutes, "/"));
 router.use("/coupons", require("./couponRoutes").admin);
 
-router.get("/returns", async (req, res) => {
-  try {
-    const orders = await Order.find({ "returnRequest.status": { $exists: true, $ne: null } })
-      .populate("user", "name phone email")
-      .sort({ "returnRequest.requestedAt": -1 })
-      .limit(100)
-      .lean();
-    const data = await Promise.all(orders.map(async (order) => {
-      try {
-        const plan = quoteReturn(order);
-        const payment = await Payment.findOne({ order: order._id }).select("status").lean();
-        const paid = order.payment?.status === "paid" || payment?.status === "success";
-        return { ...order, refundPreview: { amount: paid ? plan.amount : 0, destination: paid && plan.amount > 0 ? (["upi", "card", "wallet"].includes(order.payment?.method) ? "original" : "wallet") : "none", fullRefund: plan.fullRefund } };
-      } catch (error) { return { ...order, refundPreview: { error: error.message } }; }
-    }));
-    res.json({ success: true, data });
-  } catch (error) {
-    res.status(500).json({ success: false, message: "Failed to load returns" });
-  }
+const listAdminReturns = require('../utils/adminReturnList').createAdminReturnList({ Order, Payment, quoteReturn, validId: mongoose.isObjectIdOrHexString });
+router.get('/returns', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try { const result = await listAdminReturns(req.query); res.json({ success: true, ...result }); }
+  catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : 'Failed to load returns' }); }
 });
 
 router.put("/returns/:id", async (req, res) => {

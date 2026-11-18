@@ -35,7 +35,7 @@ const PaymentSchema = new mongoose.Schema(
 
     method: {
       type: String,
-      enum: ["cod", "upi", "card", "wallet", "balance"],
+      enum: ["cod", "upi", "card", "wallet", "balance", "online"],
       required: true,
       index: true,
     },
@@ -90,6 +90,7 @@ const PaymentSchema = new mongoose.Schema(
       reason: String,
       refundedAt: Date,
       gatewayRefundId: String,
+      bankReference: String,
       destination: { type: String, enum: ["wallet", "original"] },
     },
 

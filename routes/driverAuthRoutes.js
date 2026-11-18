@@ -11,7 +11,15 @@ const {
   enteredOtpMatchesStored,
 } = require("../utils/twoFactorSms");
 
+const { cashCollection } = require('../utils/cashCollection');
 const router = express.Router();
+router.post('/orders/:ref/payment', driverOnlyMiddleware, async (req, res) => {
+  if (req.auth?.demo) return res.status(403).json({ success: false, message: 'Live payment checks are unavailable in review accounts' });
+  try {
+    const data = await cashCollection({ ref: req.params.ref, actorId: req.driver.id, driver: true, action: req.body.action || 'check' });
+    res.json({ success: true, data });
+  } catch (error) { res.status(error.statusCode || 503).json({ success: false, message: error.statusCode ? error.message : 'Payment check is temporarily unavailable. Do not collect cash.' }); }
+});
 const attempts = new Map();
 router.use((req, res, next) => {
   if (!['/send-otp', '/verify-otp'].includes(req.path)) return next();

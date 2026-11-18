@@ -43,12 +43,12 @@ async function rewardReferralOnDelivery(customerId) {
   await creditWallet({
     userId: customer._id,
     amount: REFERRAL_REWARD,
-    reason: "refund",
+    reason: "referral",
   });
   await creditWallet({
     userId: customer.referredBy,
     amount: REFERRAL_REWARD,
-    reason: "refund",
+    reason: "referral",
   });
   customer.referralRewardPaid = true;
   await customer.save();

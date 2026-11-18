@@ -1,5 +1,8 @@
 const verifyCapturedPayment = require('../utils/verifyCapturedPayment');
 const express = require("express");
+const codOnline = require('../utils/codOnlinePayment');
+const walletOperations = require('../utils/walletOperations');
+const { updatePaymentAndDelivery } = require('../utils/codCashGuard');
 const router = express.Router();
 const Payment = require("../models/Payment"); // Adjust path as needed
 const Order = require("../models/Orders"); // Adjust path as needed
@@ -48,6 +51,20 @@ const verifyRazorpaySignature = ({
     .digest("hex");
   return expected === signature;
 };
+
+// Customer ID comes from the authenticated session, never from the submitted body.
+for (const action of ['start', 'check', 'verify', 'cancel']) {
+  router.post('/cod-online/' + action, async (req, res) => {
+    if (req.auth?.role !== 'customer' || req.auth.demo) return res.status(403).json({ success: false, message: 'Customer sign-in required' });
+    try {
+      const data = await codOnline.customer(action, { ...req.body, userId: req.auth.userId });
+      res.json({ success: true, data });
+    } catch (error) {
+      res.status(error.statusCode || 503).json({ success: false,
+        message: error.statusCode ? error.message : 'Payment confirmation is unavailable. Check payment before paying again or paying cash.' });
+    }
+  });
+}
 
 /* ================= GET PAYMENT BY ID ================= */
 
@@ -425,11 +442,15 @@ router.post("/webhook/razorpay", async (req, res) => {
 
     const payload = JSON.parse(rawBody.toString("utf8"));
     const event = payload?.event;
+    if (await walletOperations.webhook(payload)) return res.status(200).json({ success: true });
+    if (await require('../utils/orderAfterSales').webhook(payload)) return res.status(200).json({ success: true });
     const paymentEntity = payload?.payload?.payment?.entity;
 
     if (!paymentEntity?.id) {
       return res.status(200).json({ success: true, message: "Webhook ignored" });
     }
+
+    if (await codOnline.webhook(paymentEntity)) return res.status(200).json({ success: true });
 
     const paymentDoc = await Payment.findOne({
       "gateway.paymentId": paymentEntity.id,
@@ -759,66 +780,16 @@ router.post("/:id/refund", (_req, res) => {
  * @desc    Mark COD payment as collected
  * @access  Private (Delivery Agent/Admin)
  */
-router.post("/:id/collect-cod", async (req, res) => {
+router.post('/:id/collect-cod', async (req, res) => {
   try {
-    const { id } = req.params;
-
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment ID format",
-      });
-    }
-
-    const payment = await Payment.findById(id);
-
-    if (!payment) {
-      return res.status(404).json({
-        success: false,
-        message: "Payment not found",
-      });
-    }
-
-    if (!payment.isCod) {
-      return res.status(400).json({
-        success: false,
-        message: "This is not a COD payment",
-      });
-    }
-
-    if (payment.codCollected) {
-      return res.status(400).json({
-        success: false,
-        message: "COD already collected",
-      });
-    }
-
-    payment.status = "success";
-    payment.codCollected = true;
-    payment.collectedAt = new Date();
-
-    await payment.save();
-
-    // Update order
-    await Order.findByIdAndUpdate(payment.order, {
-      "payment.status": "paid",
-      "payment.codCollected": true,
-      "payment.paidAt": new Date(),
-    });
-    await settlePaidOrder(payment.order);
-
-    res.json({
-      success: true,
-      message: "COD collected successfully",
-      data: payment,
-    });
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(400).json({ success: false, message: 'Invalid payment ID' });
+    const payment = await Payment.findById(req.params.id);
+    if (!payment) return res.status(404).json({ success: false, message: 'Payment not found' });
+    const order = await updatePaymentAndDelivery({ orderId: payment.order, cashOnly: true });
+    await settlePaidOrder(order._id);
+    res.json({ success: true, message: 'COD collected successfully', data: await Payment.findById(payment._id) });
   } catch (error) {
-    console.error("Collect COD error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Failed to mark COD as collected",
-      error: error.message,
-    });
+    res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : 'Could not collect COD payment' });
   }
 });
 

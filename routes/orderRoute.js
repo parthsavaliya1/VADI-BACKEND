@@ -1,5 +1,7 @@
 const verifyCapturedPayment = require('../utils/verifyCapturedPayment');
 const express = require("express");
+const orderCancellation = require("../utils/orderCancellation");
+const { updatePaymentAndDelivery } = require("../utils/codCashGuard");
 const router = express.Router();
 const Order = require("../models/Orders"); // Adjust path as needed
 const Payment = require("../models/Payment");
@@ -559,7 +561,7 @@ router.get("/:id/invoice", async (req, res) => {
       });
     }
 
-    if (order.status !== "delivered") {
+    if (!["delivered", "returned"].includes(order.status)) {
       return res.status(400).json({
         success: false,
         message: "Invoice is available only after the order is delivered",
@@ -827,22 +829,6 @@ router.put("/:id/status", async (req, res) => {
         updateData.deliveredByDriver = order.deliveryHandoverVerifiedByDriver;
       }
 
-      // For COD, mark payment as success when delivered
-      if (order.payment.isCod) {
-        updateData["payment.status"] = "paid";
-        updateData["payment.codCollected"] = true;
-        updateData["payment.paidAt"] = new Date();
-
-        // Update payment record
-        await Payment.findOneAndUpdate(
-          { order: order._id },
-          {
-            status: "success",
-            codCollected: true,
-            collectedAt: new Date(),
-          },
-        );
-      }
     }
 
     // Add notes if provided
@@ -850,15 +836,19 @@ router.put("/:id/status", async (req, res) => {
       updateData.notes = notes;
     }
 
-    const updatedOrder = await Order.findByIdAndUpdate(id, updateData, {
-      new: true,
-      runValidators: true,
-    }).populate("items.product", "name image");
+    if (prevStatus !== status) {
+      updateData.$push = { statusHistory: { from: prevStatus, to: status,
+        reason: String(req.body.reason || notes || 'Admin status update').slice(0, 500),
+        changedBy: req.auth?.id || req.admin?.id, changedAt: new Date() } };
+    }
+    const updatedOrder = status === 'delivered'
+      ? await updatePaymentAndDelivery({ orderId: id, update: updateData, expectedStatus: prevStatus })
+      : await Order.findByIdAndUpdate(id, updateData, { new: true, runValidators: true }).populate('items.product', 'name image');
 
     if (updatedOrder && status === "delivered" && order.payment.isCod) await settlePaidOrder(order._id);
 
     if (updatedOrder && prevStatus !== status) {
-      await notifyOrderStatus(updatedOrder, status, { handoverCode: handoverPlain });
+      await notifyOrderStatus(updatedOrder, status, { previousStatus: prevStatus });
       if (status === "delivered") {
         await rewardReferralOnDelivery(updatedOrder.user);
       }
@@ -871,9 +861,9 @@ router.put("/:id/status", async (req, res) => {
     });
   } catch (error) {
     console.error("Update order status error:", error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: "Failed to update order status",
+      message: error.statusCode ? error.message : "Failed to update order status",
       error: error.message,
     });
   }
@@ -986,29 +976,11 @@ router.post(
         deliveredByDriver: driverId,
       };
 
-      if (order.payment?.isCod) {
-        finalizeUpdate["payment.status"] = "paid";
-        finalizeUpdate["payment.codCollected"] = true;
-        finalizeUpdate["payment.paidAt"] = new Date();
-      }
-
-      const updatedOrder = await Order.findByIdAndUpdate(
-        orderIdStr,
-        finalizeUpdate,
-        { new: true, runValidators: true },
-      ).populate("items.product", "name image");
-
-      if (order.payment?.isCod) {
-        await Payment.findOneAndUpdate(
-          { order: order._id },
-          {
-            status: "success",
-            codCollected: true,
-            collectedAt: new Date(),
-          },
-        );
-        await settlePaidOrder(order._id);
-      }
+      const updatedOrder = await updatePaymentAndDelivery({
+        orderId: orderIdStr, update: finalizeUpdate, expectedStatus: 'out_for_delivery',
+        expectedCipher: order.deliveryHandoverCipher, driverId,
+      });
+      if (updatedOrder.payment?.status === 'paid') await settlePaidOrder(order._id);
 
       if (updatedOrder) {
         await notifyOrderStatus(updatedOrder, "delivered");
@@ -1017,14 +989,16 @@ router.post(
 
       return res.json({
         success: true,
-        message: "Code verified — order marked as delivered.",
+        message: updatedOrder.payment?.method === 'cod'
+          ? 'Code verified — order delivered and COD cash recorded.'
+          : 'Code verified — order delivered. Paid online: do not collect cash.',
         data: updatedOrder,
       });
     } catch (error) {
       console.error("Verify delivery handover error:", error);
-      return res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         success: false,
-        message: "Failed to verify handover code",
+        message: error.statusCode ? error.message : "Failed to verify handover code",
         error: error.message,
       });
     }
@@ -1038,136 +1012,40 @@ router.post(
  * @desc    Cancel order (User/Admin)
  * @access  Private
  */
-router.post("/:id/cancel", async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
+function cancellationResponse(order) {
+  const c = order.cancellation;
+  if (c?.refundStatus === 'failed') return 'Order cancelled. The payment provider reported a refund failure. Contact support with the refund reference.';
+  return c?.state === 'processing' ? 'Order cancelled. The original-payment refund is pending and will be checked automatically.'
+    : c?.refundAmount > 0 ? 'Order cancelled. Refund recorded to ' + (c.refundedTo === 'wallet' ? 'your VADI wallet.' : 'the original payment method.')
+    : 'Order cancelled. No payment was collected; no refund is needed.';
+}
+router.post('/:id/cancel', async (req, res) => {
   try {
-    const { id } = req.params;
-    const { userId, reason } = req.body;
-
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      await session.abortTransaction();
-      return res.status(400).json({
-        success: false,
-        message: "Invalid order ID format",
-      });
-    }
-
-    const order = await Order.findById(id)
-      .select("+deliveryHandoverCipher")
-      .session(session);
-
-    if (!order) {
-      await session.abortTransaction();
-      return res.status(404).json({
-        success: false,
-        message: "Order not found",
-      });
-    }
-
-    // Verify user owns this order
-    if (userId && order.user.toString() !== userId) {
-      await session.abortTransaction();
-      return res.status(403).json({
-        success: false,
-        message: "Unauthorized to cancel this order",
-      });
-    }
-
-    // Check if order can be cancelled
-    if (["delivered", "cancelled", "returned"].includes(order.status)) {
-      await session.abortTransaction();
-      return res.status(400).json({
-        success: false,
-        message: `Cannot cancel ${order.status} order`,
-      });
-    }
-
-    // Prevent cancellation if out for delivery (optional business rule)
-    if (order.status === "out_for_delivery") {
-      await session.abortTransaction();
-      return res.status(400).json({
-        success: false,
-        message: "Cannot cancel order that is out for delivery",
-      });
-    }
-
-    const wasPaid = order.payment.status === "paid";
-
-    if (order.payment.method === "balance" && order.payment.status === "paid") {
-      await creditWallet({
-        userId: order.user,
-        amount: order.grandTotal,
-        reason: "refund",
-        orderId: order._id,
-        session,
-      });
-      order.payment.status = "refunded";
-    } else {
-      order.payment.status = "cancelled";
-    }
-
-    // Update order status
-    order.status = "cancelled";
-    order.cancelledAt = new Date();
-    order.cancelReason = reason;
-    order.deliveryHandoverVerifiedAt = null;
-    order.deliveryHandoverVerifiedByDriver = null;
-    order.deliveryHandoverCipher = null;
-    order.deliveryHandoverGeneratedAt = null;
-    order.deliveryHandoverWrongAttempts = 0;
-
-    await order.save({ session });
-
-    // Update payment status
-    await Payment.findOneAndUpdate(
-      { order: order._id },
-      { status: order.payment.method === "balance" ? "refunded" : "cancelled" },
-      { session },
-    );
-
-    // Restore stock
-    await restoreStock(order.items);
-
-    await session.commitTransaction();
-
-    if (wasPaid) {
-      await reverseOrderCommission(order._id);
-    }
-
-    await notifyOrderStatus(order, "cancelled");
-
-    res.json({
-      success: true,
-      message: "Order cancelled successfully",
-      data: order,
-    });
-  } catch (error) {
-    await session.abortTransaction();
-    console.error("Cancel order error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Failed to cancel order",
-      error: error.message,
-    });
-  } finally {
-    session.endSession();
-  }
+    const order = await orderCancellation.cancel({ id: req.params.id, actor: req.auth, reason: req.body.reason });
+    res.json({ success: true, message: cancellationResponse(order), data: order });
+  } catch (error) { res.status(error.statusCode || 503).json({ success: false,
+    message: error.statusCode ? error.message : 'Could not confirm cancellation. Refresh the order before trying again.' }); }
+});
+router.post('/:id/cancel/refund/check', async (req, res) => {
+  try {
+    const order = await orderCancellation.check({ id: req.params.id, actor: req.auth });
+    res.json({ success: true, message: cancellationResponse(order), data: order });
+  } catch (error) { res.status(error.statusCode || 503).json({ success: false,
+    message: error.statusCode ? error.message : 'Refund status is temporarily unavailable. No additional refund was started.' }); }
 });
 
 router.post("/:id/return", async (req, res) => {
   try {
     const { id } = req.params;
-    const { userId, reason, items } = req.body;
+    const { userId, reason, items, packagingConfirmed } = req.body;
     if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(userId)) {
       return res.status(400).json({ success: false, message: "Order and user are required" });
     }
     const note = String(reason || "").trim();
-    if (note.length < 5) {
+    if (note.length < 5 || note.length > 1000) {
       return res.status(400).json({
         success: false,
-        message: "Please describe the issue in at least 5 characters",
+        message: "Please describe the issue in 5–1000 characters",
       });
     }
 
@@ -1188,6 +1066,7 @@ router.post("/:id/return", async (req, res) => {
         message: `A return is already ${order.returnRequest.status}`,
       });
     }
+    if (packagingConfirmed !== true) return res.status(400).json({ success: false, message: 'Confirm that the packaging is unopened and all seals are intact.' });
     const deliveredAt = order.deliveredAt || order.updatedAt;
     if (Date.now() - new Date(deliveredAt).getTime() > RETURN_WINDOW_MS) {
       return res.status(400).json({
@@ -1199,7 +1078,7 @@ router.post("/:id/return", async (req, res) => {
     const returnItems = validateReturnItems(order, items);
     const saved = await Order.findOneAndUpdate({ _id: id, status: "delivered", "returnRequest.status": { $exists: false } }, {
       $set: { returnRequest: {
-        status: "pending", reason: note.slice(0, 1000), requestedAt: new Date(), items: returnItems,
+        status: "pending", reason: note.slice(0, 1000), packagingConfirmed: true, requestedAt: new Date(), items: returnItems,
         refundAmount: 0, refundedTo: "none",
       } },
     }, { new: true, runValidators: true });

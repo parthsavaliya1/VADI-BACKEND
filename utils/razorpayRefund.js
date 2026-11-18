@@ -22,7 +22,7 @@ async function refundRazorpayPayment(paymentId, amountRupees) {
 async function ensureOriginalRefund({ paymentId, amount, receipt }, client = razorpay) {
   if (!client) throw Object.assign(new Error("Razorpay is not configured. The return remains pending for reconciliation."), { statusCode: 503 });
   const paise = Math.round(Number(amount) * 100);
-  if (!paymentId || !Number.isSafeInteger(paise) || paise < 100 || !/^return_[a-f0-9]{24}$/i.test(receipt)) {
+  if (!paymentId || !Number.isSafeInteger(paise) || paise < 100 || !/^(return|cod|cancel)_[a-f0-9]{24}$/i.test(receipt)) {
     throw Object.assign(new Error("A valid payment reference and refund of at least ₹1 are required"), { statusCode: 409 });
   }
   async function existingRefund() {
@@ -46,7 +46,7 @@ async function ensureOriginalRefund({ paymentId, amount, receipt }, client = raz
     throw Object.assign(new Error("The gateway refund does not match this return. Review it before proceeding."), { statusCode: 409 });
   }
   if (!["pending", "processed"].includes(refund.status)) {
-    throw Object.assign(new Error("The original refund failed or has an unknown state. Review it in Razorpay; no wallet credit was issued."), { statusCode: 409 });
+    throw Object.assign(new Error("The original refund failed or has an unknown state. Review it in Razorpay; no wallet credit was issued."), { statusCode: 409, refundStatus: refund.status, gatewayRefundId: refund.id });
   }
   return refund;
 }

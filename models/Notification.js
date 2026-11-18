@@ -12,6 +12,7 @@ const NotificationSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    deliveryKey: { type: String, unique: true, sparse: true },
     searchQuery: { type: String, default: "" },
     imageUrl: {
       type: String,

@@ -75,7 +75,7 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
   const candidate = await Order.findById(id);
   if (!candidate) fail('Order not found', 404);
   if (candidate.status !== 'delivered') fail('Returns can be resolved only for delivered orders', 409);
-  const online = ['upi', 'card', 'wallet'].includes(candidate.payment.method);
+  const online = ['upi', 'card', 'wallet', 'online'].includes(candidate.payment.method);
   const candidatePayment = await Payment.findOne({ order: id });
   if (['refunded', 'partial_refund'].includes(candidatePayment?.status) || candidatePayment?.refund?.amount > 0 || candidate.payment.status === 'refunded') {
     fail('A refund is already recorded. Review it before issuing another.', 409);
@@ -92,7 +92,7 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
       const operation = pendingGateway ? candidate.returnRequest.refundOperation : {
         receipt: `return_${id}`, amount: plan.amount,
         paymentId: candidate.payment.transactionId || candidatePayment?.gateway?.paymentId,
-        adminNote: adminNote.trim(), restock,
+        adminNote: adminNote.trim(), restock, adminId,
       };
       if (!candidatePayment || !operation.paymentId || operation.amount > Number(candidatePayment.amount) || operation.amount !== plan.amount) {
         fail('Payment reference or refund amount is invalid. Reconcile this payment first.', 409);
@@ -112,7 +112,7 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
       try {
         gatewayRefund = await ensureOriginalRefund({ paymentId: operation.paymentId, amount: operation.amount, receipt: operation.receipt });
       } catch (error) {
-        await Order.updateOne({ _id: id, 'returnRequest.status': 'processing' }, { $set: { 'returnRequest.refundOperation.error': error.message } });
+        await Order.updateOne({ _id: id, 'returnRequest.status': 'processing' }, { $set: { 'returnRequest.refundOperation.error': error.message, 'returnRequest.refundStatus': error.refundStatus === 'failed' ? 'failed' : 'processing' } });
         throw error;
       }
       await Order.updateOne({ _id: id, 'returnRequest.status': 'processing' }, { $set: {
@@ -123,6 +123,7 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
       // Retried approvals use the original restocking and note decision.
       restock = operation.restock;
       adminNote = operation.adminNote;
+      adminId = operation.adminId || adminId;
     }
   }
   const expectedStatus = gatewayRefund ? 'processing' : 'pending';
@@ -139,6 +140,11 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
       const claimed = await Order.updateOne({ _id: id, status: 'delivered', 'returnRequest.status': expectedStatus },
         { $set: { 'returnRequest.status': 'processing', 'returnRequest.refundStatus': 'processing' } }, { session });
       if (!claimed.modifiedCount) fail('This return changed. Refresh before trying again.', 409);
+      if (action === 'approve' && !order.returnRequest.fulfillment?.stage) {
+        patch['returnRequest.fulfillment.stage'] = 'pickup_pending';
+        patch['returnRequest.fulfillment.version'] = 0;
+        patch['returnRequest.fulfillment.history'] = [{ stage: 'pickup_pending', action: 'approved', at: new Date(), actor: adminId, role: 'admin' }];
+      }
       let refundedTo = 'none';
       let refundAmount = 0;
       if (action === 'approve') {
@@ -164,7 +170,7 @@ async function resolveOrderReturn({ id, action, adminNote = '', restock = false,
           patch['payment.status'] = fullPaymentRefund ? 'refunded' : 'paid';
           await Payment.updateOne({ _id: payment._id }, { $set: {
             status: fullPaymentRefund ? 'refunded' : 'partial_refund',
-            refund: { amount: refundAmount, reason: order.returnRequest.reason, refundedAt: new Date(), destination: refundedTo, gatewayRefundId: gatewayRefund?.id },
+            refund: { amount: refundAmount, reason: order.returnRequest.reason, refundedAt: new Date(), destination: refundedTo, gatewayRefundId: gatewayRefund?.id, bankReference: gatewayRefund?.acquirer_data?.rrn || gatewayRefund?.acquirer_data?.arn || gatewayRefund?.acquirer_data?.utr },
           } }, { session });
           Object.assign(patch, await adjustReturnCommission(order, plan, session));
         } else if (plan.fullRefund && !paid) {

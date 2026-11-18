@@ -291,3 +291,10 @@ after(async () => {
   await new Promise((resolve) => server.close(resolve));
   for (const [object, key, value] of originals.reverse()) object[key] = value;
 });
+
+test('cancelled paid orders cannot create new seller credit during refund processing', async () => {
+  state.order.status = 'cancelled'; state.order.commissionSettled = false; state.order.commissionReversed = false;
+  state.ledgers = [];
+  await require('../utils/commission').settleOrderCommission(oid);
+  assert.equal(state.ledgers.length, 0); assert.equal(state.order.commissionSettled, false);
+});

@@ -193,7 +193,7 @@ const OrderSchema = new mongoose.Schema(
     payment: {
       method: {
         type: String,
-        enum: ["cod", "upi", "card", "wallet", "balance"],
+        enum: ["cod", "upi", "card", "wallet", "balance", "online"],
         required: true,
       },
 
@@ -213,6 +213,10 @@ const OrderSchema = new mongoose.Schema(
         default: false,
       },
 
+      onlineAttempt: { type: mongoose.Schema.Types.ObjectId, ref: 'CodOnlineAttempt', default: null },
+      cashCollectionStarted: { type: Boolean, default: false },
+      cashCollectionBy: { type: mongoose.Schema.Types.ObjectId, default: null },
+      convertedFromCod: { type: Boolean, default: false },
       transactionId: String,
       gatewayOrderId: String,
       gatewaySignature: String,
@@ -268,6 +272,7 @@ const OrderSchema = new mongoose.Schema(
 
     statusHistory: [{
       from: String, to: String, reason: String,
+      changedByUser: mongoose.Schema.Types.ObjectId, actorRole: String,
       changedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Admin" },
       changedAt: { type: Date, default: Date.now },
       previousPaymentStatus: String, previousCodCollected: Boolean, codCollected: Boolean,
@@ -276,6 +281,15 @@ const OrderSchema = new mongoose.Schema(
 
     cancelledAt: Date,
     cancelReason: String,
+    cancellation: {
+      state: { type: String, enum: ['processing', 'completed'] },
+      reason: String, requestedAt: Date, requestedBy: mongoose.Schema.Types.ObjectId, completedAt: Date,
+      refundStatus: { type: String, enum: ['none', 'processing', 'pending', 'processed', 'failed'] },
+      refundAmount: Number, refundedTo: { type: String, enum: ['none', 'wallet', 'original'] },
+      stockRestored: Boolean, missingStockPacks: [String],
+      refundOperation: { receipt: String, paymentId: String, amount: Number, gatewayRefundId: String, bankReference: String, error: String },
+      leaseUntil: Date, leaseToken: String, nextCheckAt: Date,
+    },
 
     deliveredAt: Date,
 
@@ -285,6 +299,19 @@ const OrderSchema = new mongoose.Schema(
         enum: ["pending", "processing", "approved", "rejected"],
       },
       reason: String,
+      packagingConfirmed: Boolean,
+      fulfillment: {
+        stage: { type: String, enum: ['pickup_pending', 'pickup_assigned', 'collected', 'received', 'inspected', 'replacement_ready', 'out_for_delivery', 'completed'] },
+        version: Number,
+        pickupDriver: { id: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver' }, name: String, phone: String },
+        deliveryDriver: { id: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver' }, name: String, phone: String },
+        codeCipher: { type: String, select: false }, wrongAttempts: Number,
+        inspectionNote: String, restocked: Boolean,
+        replacement: { reference: String, amountPayable: { type: Number, enum: [0] }, createdAt: Date,
+          items: [{ product: mongoose.Schema.Types.ObjectId, variantId: mongoose.Schema.Types.ObjectId, productName: String, quantity: Number }] },
+        history: [{ stage: String, action: String, at: Date, actor: mongoose.Schema.Types.ObjectId, role: String, note: String }],
+      },
+      reconcileLeaseUntil: Date, reconcileLeaseToken: String, nextRefundCheckAt: Date,
       requestedAt: Date,
       resolvedAt: Date,
       adminNote: String,
@@ -293,7 +320,7 @@ const OrderSchema = new mongoose.Schema(
       refundStatus: { type: String, enum: ["processing", "pending", "processed", "failed", "none"] },
       refundOperation: {
         receipt: String, amount: Number, paymentId: String, adminNote: String, restock: Boolean,
-        gatewayRefundId: String, state: String, error: String,
+        gatewayRefundId: String, state: String, error: String, adminId: mongoose.Schema.Types.ObjectId,
       },
       items: [
         {
@@ -374,6 +401,13 @@ const OrderSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+
+    assignmentHistory: [{
+      from: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver', default: null },
+      to: { type: mongoose.Schema.Types.ObjectId, ref: 'Driver', required: true },
+      assignedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin', required: true },
+      assignedAt: { type: Date, default: Date.now },
+    }],
 
     /* ================= SELLER COMMISSION ================= */
 

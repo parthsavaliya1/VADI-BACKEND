@@ -32,6 +32,7 @@ const feeRoutes = require("./routes/feeRoutes");
 const couponRoutes = require("./routes/couponRoutes");
 const wishlistRoutes = require("./routes/wishlistRoutes");
 const supportRoutes = require("./routes/supportRoutes");
+const { runDueOrderNotifications } = require("./utils/orderNotify");
 const { runDueReminders } = require("./utils/repeatReminders");
 
 const { runSearchNotifications } = require("./utils/searchNotifications");
@@ -111,6 +112,7 @@ app.use(
 app.use("/search-history", require("./routes/searchHistoryRoutes"));
 app.use("/notifications", mobileAccess('notifications'), notificationRoutes);
 app.use("/api/driver", driverAuthRoutes);
+app.use("/after-sales", require("./routes/returnFulfillmentRoutes"));
 
 app.get("/", (req, res) => {
   res.send("VADI Backend running 🚀");
@@ -121,6 +123,52 @@ const razorpayKey = process.env.RAZORPAY_KEY_ID || "";
 async function start() {
   await connectDB();
   await ensureAdmin();
+  // Build the unique job/notice indexes before any worker or HTTP writer runs.
+  await require('./models/OrderStatusNotice').init();
+  await require('./models/Notification').init();
+  await require('./models/Wallet').init();
+  await require('./models/WalletTransaction').init();
+  const walletOperations = require('./utils/walletOperations');
+  let walletCheckRunning = false;
+  const checkWalletOperations = async () => {
+    if (walletCheckRunning) return;
+    walletCheckRunning = true;
+    try { await walletOperations.runDue(); } catch (error) { console.error('Wallet reconciliation:', error.message); }
+    finally { walletCheckRunning = false; }
+  };
+  void checkWalletOperations();
+  setInterval(checkWalletOperations, 60000).unref();
+  await require('./models/CodOnlineAttempt').init();
+  const codOnline = require('./utils/codOnlinePayment');
+  let codCheckRunning = false;
+  const checkCodPayments = async () => {
+    if (codCheckRunning) return;
+    codCheckRunning = true;
+    try { await codOnline.runDue(); } catch (error) { console.error('COD payment reconciliation:', error.message); }
+    finally { codCheckRunning = false; }
+  };
+  void checkCodPayments();
+  setInterval(checkCodPayments, 60000).unref();
+  const afterSales = require('./utils/orderAfterSales');
+  let afterSalesRunning = false;
+  const checkAfterSales = async () => {
+    if (afterSalesRunning) return;
+    afterSalesRunning = true;
+    try { await afterSales.runDue(); } catch (error) { console.error('Order refund reconciliation:', error.message); }
+    finally { afterSalesRunning = false; }
+  };
+  void checkAfterSales();
+  setInterval(checkAfterSales, 60000).unref();
+  let noticesRunning = false;
+  const drainOrderNotices = async () => {
+    if (noticesRunning) return;
+    noticesRunning = true;
+    try { await runDueOrderNotifications(); }
+    catch (error) { console.error('Order notification queue:', error.message); }
+    finally { noticesRunning = false; }
+  };
+  void drainOrderNotices();
+  setInterval(drainOrderNotices, 1000).unref();
   app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
   console.log(
