@@ -616,6 +616,7 @@ router.get("/:id", async (req, res) => {
 
     const order = await Order.findById(id)
       .select("+deliveryHandoverCipher")
+      .populate("assignedDriver", "name phone")
       .populate("items.product", "name image");
 
     if (!order) {
