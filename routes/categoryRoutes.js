@@ -190,7 +190,7 @@ router.get("/slug/:slug", async (req, res) => {
  */
 router.post("/", async (req, res) => {
   try {
-    const { name, image, sortOrder, showOnHome, isActive } = req.body;
+    const { name, image, sortOrder, showOnHome, isActive, comingSoon } = req.body;
 
     // Validation
     if (!name) {
@@ -218,6 +218,7 @@ router.post("/", async (req, res) => {
       sortOrder,
       showOnHome,
       isActive,
+      comingSoon,
     });
 
     await category.save();

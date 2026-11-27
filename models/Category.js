@@ -30,6 +30,11 @@ const CategorySchema = new mongoose.Schema(
       default: true,
     },
 
+    comingSoon: {
+      type: Boolean,
+      default: false,
+    },
+
     isActive: {
       type: Boolean,
       default: true,
